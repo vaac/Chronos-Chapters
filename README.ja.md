@@ -1,12 +1,12 @@
 # Chronos Chapters の使い方
 
-[English](README.md)
+[English](README.md) · [本家 Chronos](https://github.com/cielo-h/Chronos)
 
 Chronos Chapters は、OBS などで録画した長時間の映像を見返すための Windows 向け動画プレーヤーです。録画を続けながら書き込み済みの範囲を再生し、見返したい位置に名前付きのチャプターを付けられます。
 
 ## インストール（Windows x64）
 
-[Chronos Chapters のプレリリース](https://github.com/vaac/Chronos/releases/tag/v0.1.9-chapter.2) の **Assets** から、使い方に合うファイルを選びます。
+[Chronos Chapters のプレリリース](https://github.com/vaac/Chronos-Chapters/releases) の **Assets** から、使い方に合うファイルを選びます。
 
 | ファイル | 起動方法と設定の保存先 |
 | --- | --- |

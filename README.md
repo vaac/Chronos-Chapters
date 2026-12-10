@@ -6,14 +6,12 @@ Chronos Chapters is a Windows video player for reviewing long recordings, includ
 
 ## Install on Windows
 
-Download `Chronos-Chapters-Setup-x64.exe` from a Chapter Edition pre-release on the [Releases page](https://github.com/vaac/Chronos/releases).
+Download either package from [Releases](https://github.com/vaac/Chronos-Chapters/releases).
 
-| Setup option | App data |
-| --- | --- |
-| Install for this Windows user | Registers Chronos Chapters as a separate app and stores settings and logs in `%APPDATA%\ChronosChapters`. |
-| Portable | Keeps settings and logs in the `data` folder beside the executable. Choose a writable installation folder. |
+- **Installer** — Run `Chronos-Chapters-Setup-x64.exe` and choose the current user or all users. Installing for all users requires administrator approval.
+- **Portable ZIP** — Extract `Chronos-Chapters-Portable-x64.zip` and run `Chronos-Chapters.exe`. Settings and logs are stored in the `data` folder next to the executable.
 
-Both modes can coexist with standard Chronos. The `fix/chapter-based-seek` branch is based on upstream Chronos v0.1.9.
+Chronos Chapters is based on [Chronos by cielo-h](https://github.com/cielo-h/Chronos).
 
 ## Manage chapters
 

@@ -22,7 +22,7 @@ This release improves seeking in large standard MKV recordings while they are st
 
 ## Important Notes
 
-- This is an experimental pre-release built from the `fix/chapter-based-seek` branch.
+- This is an experimental pre-release built from the `main` branch.
 - Chapter information is stored externally rather than embedded into media files.
 - Seeking behavior during active recording may vary depending on the container format and recording state.
 - Bugs and compatibility issues may occur.

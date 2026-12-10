@@ -2,7 +2,7 @@ name: Chronos Chapters Windows
 
 on:
   push:
-    branches: [fix/chapter-based-seek]
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish_prerelease:
@@ -48,13 +48,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Chronos-Chapters-Windows-x64
-          path: target/windows-package/Chronos-Chapters-Setup-x64.exe
+          path: |
+            target/windows-package/Chronos-Chapters-Setup-x64.exe
+            target/windows-package/Chronos-Chapters-Portable-x64.zip
           if-no-files-found: error
 
   prerelease:
     if: >-
-      github.repository == 'vaac/Chronos' &&
-      github.ref == 'refs/heads/fix/chapter-based-seek' &&
+      github.repository == 'vaac/Chronos-Chapters' &&
+      github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish_prerelease) ||
        (github.event_name == 'push' && contains(github.event.head_commit.message, 'Chapter-Prerelease:')))
     needs: setup
@@ -91,11 +93,14 @@ jobs:
           $displayVersion = "$version-chapter.$iteration"
           $tag = "v$displayVersion"
           $asset = 'release-assets/Chronos-Chapters-Setup-x64.exe'
-          if (!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing installer: $asset" }
+          $portable = 'release-assets/Chronos-Chapters-Portable-x64.zip'
+          foreach ($file in @($asset, $portable)) {
+              if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing release asset: $file" }
+          }
 
-          $head = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/fix/chapter-based-seek" --jq '.object.sha'
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
-              throw 'Only the current head of fix/chapter-based-seek can be published.'
+              throw 'Only the current head of main can be published.'
           }
 
           $existing = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq (' .[] | select(.tag_name == "{0}") | .tag_name' -f $tag)
@@ -105,5 +110,5 @@ jobs:
           gh api "repos/$env:GITHUB_REPOSITORY/git/refs" --method POST -f "ref=refs/tags/$tag" -f "sha=$env:GITHUB_SHA" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Could not create the new tag $tag. Existing refs are never moved." }
 
-          gh release create $tag $asset --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false --title "Chronos Chapter Edition $displayVersion" --notes-file 'packaging/chapter-prerelease.md'
+          gh release create $tag $asset $portable --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false --title "Chronos Chapter Edition $displayVersion" --notes-file 'packaging/chapter-prerelease.md'
           if ($LASTEXITCODE -ne 0) { throw "Could not publish $tag." }
