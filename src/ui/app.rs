@@ -1,7 +1,11 @@
-use crate::config::{AppConfig, CursorMode};
-use crate::ui::config_window::{ConfigWindow, key_label};
+use crate::chapters::SeekRange;
+use crate::config::{
+    AppConfig, CursorMode, FullscreenUi, HotkeyConfig, KeyBinding, ModifierSides,
+    SHORT_SEEK_SECONDS, UiLanguage, keyboard_shortcut, pressed_shortcut,
+};
+use crate::ui::config_window::{ConfigWindow, key_label, matching_shortcut};
 use crate::ui::log_window::LogWindow;
-use crate::ui::seekbar::SeekbarWidget;
+use crate::ui::seekbar::{SeekbarWidget, chapter_marker_strip};
 use crate::ui::toast::*;
 use crate::video::mpv_manager::MpvManager;
 use crate::video::mpv_texture_renderer::MpvTextureRenderer;
@@ -29,6 +33,10 @@ pub struct App {
     config: AppConfig,
     log_window: LogWindow,
     config_window: ConfigWindow,
+    modifier_sides: ModifierSides,
+    initial_modifier_sides: ModifierSides,
+    fullscreen: bool,
+    pending_video_click: Option<f64>,
     thumbnail_manager: Option<ThumbnailManager>,
     clipboard: Option<Clipboard>,
     toast: Option<Toast>,
@@ -105,6 +113,10 @@ impl App {
             config,
             log_window: LogWindow::new(),
             config_window: ConfigWindow::default(),
+            modifier_sides: ModifierSides::default(),
+            initial_modifier_sides: ModifierSides::default(),
+            fullscreen: false,
+            pending_video_click: None,
             thumbnail_manager: None,
             clipboard: Clipboard::new().ok(),
             toast: None,
@@ -148,9 +160,11 @@ impl App {
     }
 
     fn open_file(&mut self) {
+        let language = self.config.ui_language;
         if let Some(path) = FileDialog::new()
+            .set_title(language.text("Open Video", "動画を開く"))
             .add_filter(
-                "Video Files",
+                language.text("Video Files", "動画ファイル"),
                 &[
                     "mp4", "mkv", "ts", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpeg", "mpg",
                     "m2ts", "mxf",
@@ -168,6 +182,7 @@ impl App {
     fn open(&mut self, path: String) {
         self.thumbnail_manager = Some(ThumbnailManager::new(path.clone()));
 
+        self.pending_video_click = None;
         self.drag_pos = None;
         self.last_seek_time = 0.0;
 
@@ -191,8 +206,12 @@ impl App {
     }
 
     fn save_frame_as_image(&mut self) {
+        let language = self.config.ui_language;
         let Some((rgb_data, width, height)) = self.capture_frame() else {
-            self.show_toast("Failed to capture frame", ToastKind::Error);
+            self.show_toast(
+                language.text("Failed to capture frame", "フレームを取得できませんでした"),
+                ToastKind::Error,
+            );
             return;
         };
 
@@ -203,6 +222,7 @@ impl App {
         }
 
         let Some(path) = FileDialog::new()
+            .set_title(language.text("Save Current Frame", "現在のフレームを保存"))
             .add_filter("PNG", &["png"])
             .set_file_name("capture.png")
             .save_file()
@@ -219,11 +239,14 @@ impl App {
         if let Err(e) = img.save(&path) {
             let msg = "Save failed";
             log::error!("{}: {}", msg, e);
-            self.show_toast(msg, ToastKind::Error);
+            self.show_toast(
+                language.text(msg, "画像を保存できませんでした"),
+                ToastKind::Error,
+            );
         } else {
             let msg = "Saved successfully";
             log::info!("{}: {:?}", msg, path);
-            self.show_toast(msg, ToastKind::Success);
+            self.show_toast(language.text(msg, "画像を保存しました"), ToastKind::Success);
         }
 
         if was_playing {
@@ -232,13 +255,23 @@ impl App {
     }
 
     fn copy_frame_to_clipboard(&mut self) {
+        let language = self.config.ui_language;
         let Some((rgb_data, width, height)) = self.capture_frame() else {
-            self.show_toast("Failed to capture frame", ToastKind::Error);
+            self.show_toast(
+                language.text("Failed to capture frame", "フレームを取得できませんでした"),
+                ToastKind::Error,
+            );
             return;
         };
 
         let Some(cb) = &mut self.clipboard else {
-            self.show_toast("Failed to get clipboard", ToastKind::Error);
+            self.show_toast(
+                language.text(
+                    "Failed to get clipboard",
+                    "クリップボードにアクセスできませんでした",
+                ),
+                ToastKind::Error,
+            );
             return;
         };
 
@@ -256,11 +289,17 @@ impl App {
         if let Err(e) = cb.set_image(img) {
             let msg = "Failed to copy to clipboard";
             log::error!("{}: {}", msg, e);
-            self.show_toast(msg, ToastKind::Error);
+            self.show_toast(
+                language.text(msg, "クリップボードにコピーできませんでした"),
+                ToastKind::Error,
+            );
         } else {
             let msg = "Copied to clipboard";
             log::info!("{}", msg);
-            self.show_toast(msg, ToastKind::Success);
+            self.show_toast(
+                language.text(msg, "クリップボードにコピーしました"),
+                ToastKind::Success,
+            );
         }
     }
 
@@ -311,6 +350,10 @@ impl App {
     }
 
     fn update_config(&mut self, ui: &Ui) {
+        // The native window restores its placement when leaving fullscreen.
+        if self.fullscreen || ui.input(|i| i.viewport().fullscreen == Some(true)) {
+            return;
+        }
         let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let outer_rect = ui.input(|i| i.viewport().outer_rect);
         let inner_rect = ui.input(|i| i.viewport().inner_rect);
@@ -340,70 +383,86 @@ impl App {
     }
 
     fn handle_shortcuts(&mut self, ui: &Ui) {
-        if ui.egui_wants_keyboard_input() {
+        let ctx = ui.ctx();
+        if self.config_window.editing_shortcut() || ctx.text_edit_focused() {
             return;
         }
 
-        if self.config_window.capturing.is_some() {
+        let hk = self.config.hotkeys;
+        let escape = self
+            .fullscreen
+            .then_some(keyboard_shortcut(egui::Key::Escape, egui::Modifiers::NONE));
+        let sides = self.initial_modifier_sides;
+        if ctx.input_mut(|input| {
+            consume_window_shortcut(input, &hk, sides, hk.toggle_fullscreen, escape)
+        }) {
+            self.toggle_fullscreen(ctx);
+            return;
+        }
+        if ctx.input_mut(|input| consume_window_shortcut(input, &hk, sides, hk.open_settings, None))
+        {
+            self.config_window.open = !self.config_window.open;
             return;
         }
 
-        let hk = self.config.hotkeys.clone();
-        let mut zoom_req: Option<f32> = None;
-        ui.input(|i| {
-            if i.key_pressed(hk.play_pause) {
-                self.mpv.toggle_pause();
-            }
-            if i.key_pressed(hk.seek_backward) {
-                self.mpv.seek(-5.0);
-            }
-            if i.key_pressed(hk.seek_forward) {
-                self.mpv.seek(5.0);
-            }
-            if i.key_pressed(hk.seek_start) {
-                self.mpv.seek_start();
-            }
-            if i.key_pressed(hk.seek_end) {
-                self.mpv.seek_end();
-            }
-            if i.key_pressed(hk.frame_step) {
-                self.mpv.frame_step();
-            }
-            if i.key_pressed(hk.frame_back_step) {
-                self.mpv.frame_back_step();
-            }
-            if i.key_pressed(hk.seek_marker) {
-                self.mpv.seek_absolute(self.mpv.marker_time);
-            }
-            if i.key_pressed(hk.mute) {
-                self.mpv.toggle_mute();
-            }
+        let allow_plain_keys = !ui.egui_wants_keyboard_input();
+        let pressed =
+            ctx.input_mut(|input| take_bound_shortcuts(input, &hk, allow_plain_keys, sides));
+        if pressed.contains(&hk.play_pause) {
+            self.mpv.toggle_pause();
+        }
+        if pressed.contains(&hk.seek_backward) {
+            self.mpv.seek(-SHORT_SEEK_SECONDS);
+        }
+        if pressed.contains(&hk.seek_forward) {
+            self.mpv.seek(SHORT_SEEK_SECONDS);
+        }
+        if pressed.contains(&hk.seek_start) {
+            self.mpv.seek_start();
+        }
+        if pressed.contains(&hk.seek_end) {
+            self.mpv.seek_end();
+        }
+        if pressed.contains(&hk.frame_step) {
+            self.mpv.frame_step();
+        }
+        if pressed.contains(&hk.frame_back_step) {
+            self.mpv.frame_back_step();
+        }
+        if pressed.contains(&hk.seek_marker) {
+            self.mpv.seek_absolute(self.mpv.marker_time);
+        }
+        if pressed.contains(&hk.mute) {
+            self.mpv.toggle_mute();
+        }
+        self.chapter_shortcuts(&hk, &pressed);
 
-            if i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift {
-                if i.key_pressed(hk.zoom_quarter) {
-                    zoom_req = Some(0.25);
-                }
-                if i.key_pressed(hk.zoom_half) {
-                    zoom_req = Some(0.5);
-                }
-                if i.key_pressed(hk.zoom_original) {
-                    zoom_req = Some(1.0);
-                }
-                if i.key_pressed(hk.zoom_double) {
-                    zoom_req = Some(2.0);
-                }
-            }
-        });
-
-        self.chapter_shortcuts(ui, &hk);
-
-        if let Some(s) = zoom_req {
-            self.apply_zoom_key(ui.ctx(), s);
+        if let Some((_, scale)) = [
+            (hk.zoom_quarter, 0.25),
+            (hk.zoom_half, 0.5),
+            (hk.zoom_original, 1.0),
+            (hk.zoom_double, 2.0),
+        ]
+        .into_iter()
+        .rev()
+        .find(|(shortcut, _)| pressed.contains(shortcut))
+        {
+            self.apply_zoom_key(ctx, scale);
         }
     }
 
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        self.pending_video_click = None;
+        if self.fullscreen {
+            self.enter_fullscreen_chapters();
+        }
+        self.drag_pos = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
     fn apply_zoom_key(&mut self, ctx: &egui::Context, scale: f32) {
-        if !self.mpv.is_loaded {
+        if self.fullscreen || !self.mpv.is_loaded {
             return;
         }
         let v = self.mpv.video_size();
@@ -461,54 +520,70 @@ impl App {
         match ext.as_str() {
             "mp4" | "mkv" | "ts" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "mpeg"
             | "mpg" | "m2ts" | "mxf" => {
-                log::info!("ファイルをドロップしました: {}", path_str);
+                log::info!("Opening dropped file: {}", path_str);
                 self.open(path_str);
             }
             _ => {
                 let msg = format!("Unsupported file extension: {}", ext);
                 log::warn!("{}", msg);
-                self.show_toast(msg, ToastKind::Error);
+                let prefix = self
+                    .config
+                    .ui_language
+                    .text("Unsupported file extension", "対応していない拡張子");
+                self.show_toast(format!("{prefix}: {ext}"), ToastKind::Error);
             }
         }
     }
 
     fn ui_menu_bar(&mut self, ui: &mut Ui) {
+        let language = self.config.ui_language;
         let r = egui::Panel::top("menu_bar")
             .frame(egui::Frame::NONE.fill(egui::Color32::DARK_GRAY))
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button(
-                        egui::RichText::new("ファイル").color(egui::Color32::WHITE),
+                        egui::RichText::new(language.text("File", "ファイル"))
+                            .color(egui::Color32::WHITE),
                         |ui| {
-                            if ui.button("開く").clicked() {
+                            if ui.button(language.text("Open", "開く")).clicked() {
                                 self.open_file();
                                 ui.close();
                             }
                             ui.add_enabled_ui(self.mpv.is_loaded, |ui| {
-                                if ui.button("ファイルを閉じる").clicked() {
+                                if ui
+                                    .button(language.text("Close File", "ファイルを閉じる"))
+                                    .clicked()
+                                {
                                     self.mpv.close_file();
                                     self.chapters = ChapterControls::default();
                                     ui.close();
                                 }
                             });
 
-                            if ui.button("設定").clicked() {
-                                self.config_window.open = true;
-                                ui.close();
-                            }
-
                             ui.separator();
 
-                            if ui.button("終了").clicked() {
+                            if ui.button(language.text("Exit", "終了")).clicked() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                                 ui.close();
                             }
                         },
                     );
-
                     self.chapter_menu(ui);
                     if ui
-                        .button(egui::RichText::new("ログ").color(egui::Color32::WHITE))
+                        .button(
+                            egui::RichText::new(language.text("Settings", "設定"))
+                                .color(egui::Color32::WHITE),
+                        )
+                        .on_hover_text(key_label(self.config.hotkeys.open_settings))
+                        .clicked()
+                    {
+                        self.config_window.open = true;
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new(language.text("Log", "ログ"))
+                                .color(egui::Color32::WHITE),
+                        )
                         .clicked()
                     {
                         self.log_window.toggle();
@@ -519,6 +594,7 @@ impl App {
     }
 
     fn ui_video_area(&mut self, ui: &mut Ui) {
+        let language = self.config.ui_language;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ui, |ui| {
@@ -533,12 +609,54 @@ impl App {
 
                 let rect = egui::Rect::from_center_size(available_rect.center(), display_size);
 
-                let response = ui.interact(rect, ui.scope_id(), egui::Sense::click());
-                if response.clicked() {
-                    self.mpv.toggle_pause();
+                let response = ui.interact(available_rect, ui.scope_id(), egui::Sense::click());
+                let primary = egui::PointerButton::Primary;
+                let now = ui.input(|i| i.time);
+                let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+                match video_click(
+                    &mut self.pending_video_click,
+                    now,
+                    delay,
+                    response.clicked_by(primary),
+                    response.double_clicked_by(primary),
+                    response.triple_clicked_by(primary),
+                ) {
+                    Some(VideoClick::Fullscreen) => self.toggle_fullscreen(ui.ctx()),
+                    Some(VideoClick::PlayPause) if self.mpv.is_loaded => self.mpv.toggle_pause(),
+                    _ => {}
+                }
+                if let Some(deadline) = self.pending_video_click {
+                    ui.request_repaint_after(std::time::Duration::from_secs_f64(
+                        (deadline - now).max(0.0),
+                    ));
                 }
 
-                self.handle_volume_scroll(ui, &response);
+                if self.fullscreen {
+                    response.context_menu(|ui| {
+                        if ui
+                            .button(language.text("Settings", "設定"))
+                            .on_hover_text(key_label(self.config.hotkeys.open_settings))
+                            .clicked()
+                        {
+                            self.config_window.open = true;
+                            ui.close();
+                        }
+                        if ui
+                            .button(language.text("Exit Fullscreen", "全画面を終了"))
+                            .clicked()
+                        {
+                            self.toggle_fullscreen(ui.ctx());
+                            ui.close();
+                        }
+                    });
+                }
+
+                if response
+                    .hover_pos()
+                    .is_some_and(|position| rect.contains(position))
+                {
+                    self.handle_volume_scroll(ui, &response);
+                }
 
                 if tex_id != 0 {
                     let renderer = Arc::clone(&self.gl_renderer);
@@ -554,12 +672,17 @@ impl App {
             });
     }
 
-    fn ui_seekbar(&mut self, ui: &mut Ui) {
+    fn ui_seekbar(&mut self, ui: &mut Ui, show_chapter_markers: bool) {
         let mut seek_request = None;
         let mut marker_request = None;
+        let chapters = if show_chapter_markers {
+            &self.chapters.store.entries[..]
+        } else {
+            &[]
+        };
         ui.add(SeekbarWidget::new(
             &self.mpv,
-            &self.chapters.store.entries,
+            chapters,
             &mut seek_request,
             &mut marker_request,
             &mut self.thumbnail_manager,
@@ -576,27 +699,39 @@ impl App {
         }
     }
 
-    fn ui_bottom_bar(&mut self, ui: &mut Ui) {
-        if ui
-            .button(egui::RichText::new(regular::SKIP_BACK).size(BTN_SIZE))
-            .on_hover_text(format!(
-                "先頭に戻る [{}]",
-                key_label(self.config.hotkeys.seek_start)
-            ))
-            .clicked()
+    fn ui_bottom_bar(&mut self, ui: &mut Ui, seek: bool, play_pause: bool) {
+        let language = self.config.ui_language;
+        let short_seek = self
+            .config
+            .seek_buttons
+            .presets
+            .iter()
+            .find(|preset| preset.seconds == SHORT_SEEK_SECONDS);
+        if seek
+            && ui
+                .button(egui::RichText::new(regular::SKIP_BACK).size(BTN_SIZE))
+                .on_hover_text(format!(
+                    "{} [{}]",
+                    language.text("Go to start", "先頭に戻る"),
+                    key_label(self.config.hotkeys.seek_start)
+                ))
+                .clicked()
         {
             self.mpv.seek_start();
         }
 
-        if ui
-            .button(egui::RichText::new(regular::REWIND).size(BTN_SIZE))
-            .on_hover_text(format!(
-                "5秒戻る [{}]",
-                key_label(self.config.hotkeys.seek_backward)
-            ))
-            .clicked()
+        if seek
+            && short_seek.is_some_and(|preset| preset.backward)
+            && ui
+                .button(egui::RichText::new(regular::REWIND).size(BTN_SIZE))
+                .on_hover_text(format!(
+                    "{} [{}]",
+                    language.text("Back 5 seconds", "5秒戻る"),
+                    key_label(self.config.hotkeys.seek_backward)
+                ))
+                .clicked()
         {
-            self.mpv.seek(-5.0);
+            self.mpv.seek(-SHORT_SEEK_SECONDS);
         }
 
         let play_label = if self.mpv.is_playing {
@@ -605,35 +740,42 @@ impl App {
             regular::PLAY
         };
 
-        if ui
-            .button(egui::RichText::new(play_label).size(BTN_SIZE))
-            .on_hover_text(format!(
-                "再生/一時停止 [{}]",
-                key_label(self.config.hotkeys.play_pause)
-            ))
-            .clicked()
+        if play_pause
+            && ui
+                .button(egui::RichText::new(play_label).size(BTN_SIZE))
+                .on_hover_text(format!(
+                    "{} [{}]",
+                    language.text("Play / Pause", "再生・一時停止"),
+                    key_label(self.config.hotkeys.play_pause)
+                ))
+                .clicked()
         {
             self.mpv.toggle_pause();
         }
 
-        if ui
-            .button(egui::RichText::new(regular::FAST_FORWARD).size(BTN_SIZE))
-            .on_hover_text(format!(
-                "5秒進む [{}]",
-                key_label(self.config.hotkeys.seek_forward)
-            ))
-            .clicked()
+        if seek
+            && short_seek.is_some_and(|preset| preset.forward)
+            && ui
+                .button(egui::RichText::new(regular::FAST_FORWARD).size(BTN_SIZE))
+                .on_hover_text(format!(
+                    "{} [{}]",
+                    language.text("Forward 5 seconds", "5秒進む"),
+                    key_label(self.config.hotkeys.seek_forward)
+                ))
+                .clicked()
         {
-            self.mpv.seek(5.0);
+            self.mpv.seek(SHORT_SEEK_SECONDS);
         }
 
-        if ui
-            .button(egui::RichText::new(regular::SKIP_FORWARD).size(BTN_SIZE))
-            .on_hover_text(format!(
-                "末尾に移動する [{}]",
-                key_label(self.config.hotkeys.seek_end)
-            ))
-            .clicked()
+        if seek
+            && ui
+                .button(egui::RichText::new(regular::SKIP_FORWARD).size(BTN_SIZE))
+                .on_hover_text(format!(
+                    "{} [{}]",
+                    language.text("Go to end", "末尾に移動する"),
+                    key_label(self.config.hotkeys.seek_end)
+                ))
+                .clicked()
         {
             self.mpv.seek_end();
         }
@@ -649,7 +791,8 @@ impl App {
         if ui
             .button(egui::RichText::new(mute_label).size(BTN_SIZE))
             .on_hover_text(format!(
-                "ミュート [{}]",
+                "{} [{}]",
+                self.config.ui_language.text("Mute", "ミュート"),
                 key_label(self.config.hotkeys.mute)
             ))
             .clicked()
@@ -676,11 +819,12 @@ impl App {
     }
 
     fn ui_diff_control(&mut self, ui: &mut Ui) {
+        let language = self.config.ui_language;
         ui.set_height(ROW_HEIGHT);
 
         if ui
             .button(egui::RichText::new(regular::MAP_PIN_SIMPLE).size(BTN_SIZE))
-            .on_hover_text("始点を設定")
+            .on_hover_text(language.text("Set marker", "始点を設定"))
             .clicked()
         {
             self.mpv.marker_time = self.mpv.current_time;
@@ -690,10 +834,12 @@ impl App {
         let mins = (diff / 60.0).floor() as u32;
         let secs = diff % 60.0;
         ui.label(
-            egui::RichText::new(format!(
-                "差分: {:02}分{:04.1}秒 ({:06.1}秒)",
-                mins, secs, diff
-            ))
+            egui::RichText::new(match language {
+                UiLanguage::English => {
+                    format!("Difference: {mins:02}m {secs:04.1}s ({diff:06.1}s)")
+                }
+                UiLanguage::Japanese => format!("差分: {mins:02}分{secs:04.1}秒 ({diff:06.1}秒)"),
+            })
             .text_style(egui::TextStyle::Monospace)
             .size(BTN_SIZE)
             .color(egui::Color32::WHITE),
@@ -701,16 +847,20 @@ impl App {
     }
 
     fn ui_capture_control(&mut self, ui: &mut Ui) {
+        let language = self.config.ui_language;
         if ui
             .button(egui::RichText::new(regular::CAMERA).size(BTN_SIZE))
-            .on_hover_text("現在のフレームを保存")
+            .on_hover_text(language.text("Save current frame", "現在のフレームを保存"))
             .clicked()
         {
             self.save_frame_as_image();
         }
         if ui
             .button(egui::RichText::new(regular::CLIPBOARD).size(BTN_SIZE))
-            .on_hover_text("現在のフレームをクリップボードにコピー")
+            .on_hover_text(language.text(
+                "Copy current frame to clipboard",
+                "現在のフレームをクリップボードにコピー",
+            ))
             .clicked()
         {
             self.copy_frame_to_clipboard();
@@ -718,42 +868,70 @@ impl App {
     }
 
     fn ui_convenient_buttons(&mut self, ui: &mut Ui) {
+        let language = self.config.ui_language;
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-        let button = egui::Button::new(egui::RichText::new("f").size(BTN_SIZE))
-            .min_size(egui::vec2(24.0, 24.0));
+        let seek_button = |label: &str| {
+            egui::Button::new(egui::RichText::new(label).size(BTN_SIZE))
+                .min_size(egui::Vec2::splat(24.0))
+        };
 
-        let response = ui
-            .add(button)
-            .on_hover_text("左クリック: 1f戻る / 右クリック: 1f進む");
+        egui::ScrollArea::horizontal()
+            .id_salt("seek_presets")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if self.config.show_frame_seek_button {
+                        let response = ui.add(seek_button("f")).on_hover_text(language.text(
+                            "Left click: back 1 frame / Right click: forward 1 frame",
+                            "左クリック: 1フレーム戻る / 右クリック: 1フレーム進む",
+                        ));
+                        if response.clicked() {
+                            self.mpv.frame_back_step();
+                        }
+                        if response.secondary_clicked() {
+                            self.mpv.frame_step();
+                        }
+                    }
 
-        if response.clicked() {
-            self.mpv.frame_back_step();
-        }
-
-        if response.secondary_clicked() {
-            self.mpv.frame_step();
-        }
-
-        let steps: &[f64] = &[10.0, 15.0, 30.0, 60.0, 90.0, 120.0, 180.0, 270.0];
-
-        for &step in steps {
-            let label = format!("{}", step as i64);
-            let hover = format!(
-                "左クリック: {}秒戻る / 右クリック: {}秒進む",
-                step as i64, step as i64
-            );
-            let response = ui
-                .button(egui::RichText::new(label).size(BTN_SIZE))
-                .on_hover_text(hover);
-
-            if response.clicked() {
-                self.mpv.seek(-step);
-            }
-            if response.secondary_clicked() {
-                self.mpv.seek(step);
-            }
-        }
+                    for &preset in &self.config.seek_buttons.presets {
+                        if preset.seconds == SHORT_SEEK_SECONDS
+                            || !(preset.backward || preset.forward)
+                        {
+                            continue;
+                        }
+                        let seconds = preset.label();
+                        let (back, forward) = match language {
+                            UiLanguage::English => {
+                                (format!("Back {seconds}s"), format!("Forward {seconds}s"))
+                            }
+                            UiLanguage::Japanese => {
+                                (format!("{seconds}秒戻る"), format!("{seconds}秒進む"))
+                            }
+                        };
+                        let (label, hover) = match (preset.backward, preset.forward) {
+                            (true, true) => {
+                                let left = language.text("Left click", "左クリック");
+                                let right = language.text("Right click", "右クリック");
+                                (seconds, format!("{left}: {back} / {right}: {forward}"))
+                            }
+                            (true, false) => (format!("←{seconds}"), back),
+                            (false, true) => (format!("{seconds}→"), forward),
+                            (false, false) => continue,
+                        };
+                        let response = ui.add(seek_button(&label)).on_hover_text(hover);
+                        if response.clicked() {
+                            self.mpv.seek(if preset.backward {
+                                -preset.seconds
+                            } else {
+                                preset.seconds
+                            });
+                        }
+                        if preset.forward && response.secondary_clicked() {
+                            self.mpv.seek(preset.seconds);
+                        }
+                    }
+                });
+            });
     }
 
     fn ui_time_view(&mut self, ui: &mut Ui) {
@@ -787,6 +965,11 @@ impl App {
     }
 
     fn ui_control_panel(&mut self, ui: &mut Ui) {
+        let fullscreen_controls = self.fullscreen.then_some(self.config.fullscreen_ui);
+        if fullscreen_controls == Some(FullscreenUi::default()) {
+            self.panel_h = 0.0;
+            return;
+        }
         let r = egui::Panel::bottom("control_panel")
             .frame(egui::Frame::NONE.fill(egui::Color32::DARK_GRAY))
             .show(ui, |ui| {
@@ -798,12 +981,16 @@ impl App {
                         bottom: 4,
                     })
                     .show(ui, |ui| {
+                        if let Some(controls) = fullscreen_controls {
+                            self.ui_fullscreen_controls(ui, controls);
+                            return;
+                        }
                         let loaded = self.mpv.is_loaded;
 
-                        ui.add_enabled_ui(loaded, |ui| self.ui_seekbar(ui));
+                        ui.add_enabled_ui(loaded, |ui| self.ui_seekbar(ui, true));
 
                         ui.horizontal(|ui| {
-                            ui.add_enabled_ui(loaded, |ui| self.ui_bottom_bar(ui));
+                            ui.add_enabled_ui(loaded, |ui| self.ui_bottom_bar(ui, true, true));
                             ui.separator();
                             self.ui_volume_control(ui);
                             self.ui_time_view(ui);
@@ -823,18 +1010,61 @@ impl App {
         self.panel_h = r.response.rect.height();
     }
 
+    fn ui_fullscreen_controls(&mut self, ui: &mut Ui, controls: FullscreenUi) {
+        let loaded = self.mpv.is_loaded;
+        if controls.seekbar {
+            ui.add_enabled_ui(loaded, |ui| self.ui_seekbar(ui, controls.chapter_markers));
+        } else if controls.chapter_markers {
+            let range = SeekRange {
+                start: self.mpv.range_start().unwrap_or(0.0),
+                end: self.mpv.duration,
+            };
+            chapter_marker_strip(ui, range, &self.chapters.store.entries);
+        }
+
+        if controls.play_pause
+            || controls.seek_buttons
+            || controls.volume
+            || controls.chapter_list
+            || controls.playback_time
+        {
+            ui.horizontal(|ui| {
+                if controls.play_pause || controls.seek_buttons {
+                    ui.add_enabled_ui(loaded, |ui| {
+                        self.ui_bottom_bar(ui, controls.seek_buttons, controls.play_pause);
+                    });
+                }
+                if controls.volume {
+                    self.ui_volume_control(ui);
+                }
+                if controls.chapter_list {
+                    self.fullscreen_chapter_button(ui);
+                }
+                if controls.playback_time {
+                    self.ui_time_view(ui);
+                }
+            });
+        }
+        if controls.seek_buttons {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(loaded, |ui| self.ui_convenient_buttons(ui));
+            });
+        }
+    }
+
     fn ui_open_log_window(&mut self, ui: &mut Ui) {
         if self.log_window.open {
+            let language = self.config.ui_language;
             ui.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("log_window"),
                 egui::ViewportBuilder::default()
-                    .with_title("Chronos - Log")
+                    .with_title(language.text("Chronos - Log", "Chronos - ログ"))
                     .with_min_inner_size([700.0, 400.0]),
                 |ctx, class| {
                     assert!(class == egui::ViewportClass::Immediate);
 
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        self.log_window.ui_content(ui);
+                        self.log_window.ui_content(ui, language);
                     });
 
                     if ctx.input(|i| i.viewport().close_requested()) {
@@ -846,7 +1076,12 @@ impl App {
     }
 
     fn ui_open_settings_window(&mut self, ui: &mut Ui) {
-        self.config_window.show(ui, &mut self.config);
+        self.config_window.show(
+            ui,
+            &mut self.config,
+            self.initial_modifier_sides,
+            self.modifier_sides,
+        );
     }
 
     fn ui_show_toast(&mut self, ui: &mut Ui) {
@@ -898,9 +1133,336 @@ impl App {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VideoClick {
+    Fullscreen,
+    PlayPause,
+}
+
+fn video_click(
+    pending: &mut Option<f64>,
+    now: f64,
+    delay: f64,
+    clicked: bool,
+    double_clicked: bool,
+    triple_clicked: bool,
+) -> Option<VideoClick> {
+    if triple_clicked {
+        *pending = None;
+        return None;
+    }
+    if double_clicked && pending.take().is_some() {
+        return Some(VideoClick::Fullscreen);
+    }
+
+    let play_pause =
+        pending.is_some_and(|deadline| now >= deadline) || (clicked && pending.is_some());
+    if clicked {
+        *pending = Some(now + delay);
+    } else if play_pause {
+        *pending = None;
+    }
+    play_pause.then_some(VideoClick::PlayPause)
+}
+
+fn consume_window_shortcut(
+    input: &mut egui::InputState,
+    hotkeys: &HotkeyConfig,
+    mut sides: ModifierSides,
+    shortcut: KeyBinding,
+    alternative: Option<KeyBinding>,
+) -> bool {
+    let mut triggered = false;
+    input.events.retain(|event| {
+        sides.update(event);
+        if let Some((pressed, repeat)) = pressed_shortcut(event, sides)
+            && (alternative == Some(pressed)
+                || matching_shortcut(hotkeys, pressed) == Some(shortcut))
+        {
+            triggered |= !repeat;
+            false
+        } else {
+            true
+        }
+    });
+    triggered
+}
+
+fn take_bound_shortcuts(
+    input: &mut egui::InputState,
+    hotkeys: &HotkeyConfig,
+    allow_plain_keys: bool,
+    mut sides: ModifierSides,
+) -> Vec<KeyBinding> {
+    let mut shortcuts = Vec::new();
+    input.events.retain(|event| {
+        sides.update(event);
+        if let Some((pressed, _)) = pressed_shortcut(event, sides)
+            && (allow_plain_keys || pressed.modifiers.any())
+            && let Some(shortcut) = matching_shortcut(hotkeys, pressed)
+        {
+            shortcuts.push(shortcut);
+            false
+        } else {
+            true
+        }
+    });
+    shortcuts
+}
+
+fn resolve_app_shortcut(
+    event: &mut egui::Event,
+    hotkeys: &HotkeyConfig,
+    sides: ModifierSides,
+) -> bool {
+    let Some((shortcut, _)) = pressed_shortcut(event, sides) else {
+        return false;
+    };
+    if matching_shortcut(hotkeys, shortcut).is_some() {
+        return true;
+    }
+    if !shortcut.modifiers.any() {
+        return false;
+    }
+    // A shifted symbol or an AltGr layout can report a different logical key.
+    if let egui::Event::Key {
+        key,
+        physical_key: Some(physical),
+        ..
+    } = event
+        && matching_shortcut(
+            hotkeys,
+            KeyBinding {
+                logical_key: *physical,
+                ..shortcut
+            },
+        )
+        .is_some()
+    {
+        *key = *physical;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn modified_shortcuts_run_with_widget_focus_and_match_only_the_full_chord() {
+    use egui::{Event, Key, Modifiers};
+
+    let all = Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT;
+    let combo = keyboard_shortcut(Key::Num1, all);
+    let hotkeys = HotkeyConfig {
+        seek_forward: combo,
+        ..Default::default()
+    };
+    let key_event = |key, physical_key, modifiers| Event::Key {
+        key,
+        physical_key: Some(physical_key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+
+    // The logical symbol depends on the selected Windows keyboard layout.
+    let mut shifted = key_event(Key::Plus, Key::Num1, all);
+    let sides = ModifierSides::default();
+    assert!(resolve_app_shortcut(&mut shifted, &hotkeys, sides));
+
+    let partial = key_event(Key::Num1, Key::Num1, Modifiers::CTRL | Modifiers::ALT);
+    let plain = key_event(Key::Space, Key::Space, Modifiers::NONE);
+    let mut input = egui::InputState::default();
+    input.events = vec![shifted, partial.clone(), plain.clone()];
+    assert_eq!(
+        take_bound_shortcuts(&mut input, &hotkeys, false, sides),
+        [combo]
+    );
+    assert_eq!(input.events, [partial, plain]);
+}
+
+#[cfg(test)]
+#[test]
+fn physical_modifier_sides_choose_distinct_shortcuts() {
+    use egui::{Event, Key, Modifiers};
+
+    let event = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut left = ModifierSides::default();
+    left.update(&event(Key::ControlLeft, true));
+    let mut right = ModifierSides::default();
+    right.update(&event(Key::ControlRight, true));
+    let legacy = keyboard_shortcut(Key::F7, Modifiers::CTRL);
+    let left_binding = KeyBinding {
+        sides: left,
+        ..legacy
+    };
+    let right_binding = KeyBinding {
+        sides: right,
+        ..legacy
+    };
+    let hotkeys = HotkeyConfig {
+        seek_backward: left_binding,
+        seek_forward: right_binding,
+        mute: legacy,
+        ..Default::default()
+    };
+    let mut input = egui::InputState::default();
+    input.events = vec![
+        event(Key::F7, true),
+        event(Key::ControlLeft, false),
+        event(Key::ControlRight, true),
+        event(Key::F7, true),
+    ];
+    assert_eq!(
+        take_bound_shortcuts(&mut input, &hotkeys, false, left),
+        [left_binding, right_binding]
+    );
+    assert_eq!(matching_shortcut(&hotkeys, legacy), Some(legacy));
+}
+
+#[cfg(test)]
+#[test]
+fn fullscreen_shortcuts_leave_other_keys_and_ignore_repeats() {
+    use egui::{Event, Key, Modifiers};
+
+    let key_event = |key, repeat, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    };
+    let escape = key_event(Key::Escape, false, Modifiers::NONE);
+    let f11 = key_event(Key::F11, false, Modifiers::NONE);
+    let chapter = key_event(Key::L, false, Modifiers::NONE);
+    let alt_f11 = key_event(Key::F11, false, Modifiers::ALT);
+    let mut input = egui::InputState::default();
+    input.events = vec![
+        escape.clone(),
+        chapter.clone(),
+        f11.clone(),
+        alt_f11.clone(),
+    ];
+    let fullscreen = keyboard_shortcut(Key::F11, Modifiers::NONE);
+    let mut hotkeys = HotkeyConfig::default();
+    let sides = ModifierSides::default();
+    assert!(consume_window_shortcut(
+        &mut input, &hotkeys, sides, fullscreen, None
+    ));
+    assert_eq!(input.events, [escape.clone(), chapter, alt_f11]);
+
+    input.events = vec![key_event(Key::F11, true, Modifiers::NONE)];
+    let exit = Some(keyboard_shortcut(Key::Escape, Modifiers::NONE));
+    assert!(!consume_window_shortcut(
+        &mut input, &hotkeys, sides, fullscreen, exit
+    ));
+    assert!(input.events.is_empty());
+
+    input.events = vec![f11.clone(), escape];
+    let fullscreen =
+        keyboard_shortcut(Key::F6, Modifiers::ALT | Modifiers::SHIFT | Modifiers::CTRL);
+    hotkeys.toggle_fullscreen = fullscreen;
+    assert!(consume_window_shortcut(
+        &mut input, &hotkeys, sides, fullscreen, exit
+    ));
+    assert_eq!(input.events, [f11]);
+    input.events = vec![key_event(Key::F6, false, fullscreen.modifiers)];
+    assert!(consume_window_shortcut(
+        &mut input, &hotkeys, sides, fullscreen, None
+    ));
+    assert!(input.events.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn video_double_click_switches_mode_without_pausing() {
+    let mut pending = None;
+    assert_eq!(
+        video_click(&mut pending, 0.0, 0.3, true, false, false),
+        None
+    );
+    assert_eq!(
+        video_click(&mut pending, 0.2, 0.3, true, true, false),
+        Some(VideoClick::Fullscreen)
+    );
+    assert_eq!(
+        video_click(&mut pending, 0.4, 0.3, false, false, false),
+        None
+    );
+    assert_eq!(
+        video_click(&mut pending, 1.0, 0.3, true, false, false),
+        None
+    );
+    assert_eq!(
+        video_click(&mut pending, 1.4, 0.3, false, false, false),
+        Some(VideoClick::PlayPause)
+    );
+}
+
 // ── eframe::App ───────────────────────────────────────────────────────────────
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        use egui::{Event, Key, ViewportId};
+
+        let root = input.viewport_id == ViewportId::ROOT;
+        let mut sides = ModifierSides::default();
+        if root {
+            // Replay from the start of the frame so later releases cannot change an earlier chord.
+            sides = self.modifier_sides;
+            self.initial_modifier_sides = sides;
+            for event in &input.events {
+                self.modifier_sides.update(event);
+            }
+        }
+        if root && self.config_window.capturing_shortcut() {
+            return;
+        }
+        let app_shortcuts =
+            root && !ctx.text_edit_focused() && !self.config_window.editing_shortcut();
+        input.events.retain_mut(|event| {
+            sides.update(event);
+            if app_shortcuts && resolve_app_shortcut(event, &self.config.hotkeys, sides) {
+                return true;
+            }
+            let Some((shortcut, _)) = pressed_shortcut(event, sides) else {
+                return true;
+            };
+
+            let command = shortcut.modifiers.command_only();
+            let shift = shortcut.modifiers.shift;
+            let clipboard_event = match shortcut.logical_key {
+                Key::Cut => Event::Cut,
+                Key::X if command => Event::Cut,
+                Key::Delete if shift => Event::Cut,
+                Key::Copy => Event::Copy,
+                Key::C if command => Event::Copy,
+                Key::Insert if shortcut.modifiers.ctrl => Event::Copy,
+                key if key == Key::Paste
+                    || (key == Key::V && command)
+                    || (key == Key::Insert && shift) =>
+                {
+                    let Some(text) = self
+                        .clipboard
+                        .as_mut()
+                        .and_then(|clipboard| clipboard.get_text().ok())
+                    else {
+                        return false;
+                    };
+                    Event::Paste(text.replace("\r\n", "\n"))
+                }
+                _ => return true,
+            };
+            *event = clipboard_event;
+            true
+        });
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         self.update_config(ui);
 
@@ -911,18 +1473,24 @@ impl eframe::App for App {
         self.update(ui);
         self.handle_shortcuts(ui);
 
-        self.ui_menu_bar(ui);
+        if self.fullscreen {
+            self.menu_h = 0.0;
+        } else {
+            self.ui_menu_bar(ui);
+        }
 
         self.ui_control_panel(ui);
 
         self.ui_video_area(ui);
 
-        self.ui_show_toast(ui);
-
-        self.ui_open_log_window(ui);
-
+        if !self.fullscreen {
+            self.ui_show_toast(ui);
+            self.ui_open_log_window(ui);
+        }
         self.ui_open_settings_window(ui);
-        self.chapter_window(ui);
+        if !self.fullscreen || self.config.fullscreen_ui.chapter_list {
+            self.chapter_window(ui);
+        }
 
         self.draw_software_cursor(ui);
 

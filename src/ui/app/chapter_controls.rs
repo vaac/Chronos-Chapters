@@ -1,13 +1,14 @@
 use super::{App, ToastKind, key_label};
 use crate::chapters::{Chapter, Chapters, SeekAnchor, canonical_time_ms};
-use crate::config::HotkeyConfig;
-use egui::{Button, Key, RichText, Ui};
+use crate::config::{HotkeyConfig, KeyBinding, UiLanguage};
+use egui::{Button, RichText, Ui};
 use std::path::Path;
 
 #[derive(Default)]
 pub(super) struct ChapterControls {
     pub(super) store: Chapters,
     open: bool,
+    fullscreen_open: bool,
     selected: Option<u64>,
     editing: Option<(u64, String)>,
 }
@@ -34,19 +35,46 @@ impl Control {
         Self::SetCurrentStart,
     ];
 
-    fn labels(self) -> (&'static str, &'static str) {
+    fn labels(self, language: UiLanguage) -> (&'static str, &'static str) {
         match self {
-            Self::List => ("Chapters", "Chapter List"),
-            Self::Add => ("Add", "Add Chapter"),
-            Self::Previous => ("Prev", "Previous Chapter"),
-            Self::Next => ("Next", "Next Chapter"),
-            Self::SetChapterStart => ("Set Chapter Start", "Set Selected Chapter as Seek Start"),
-            Self::ToggleRange => ("Seek Range", "Toggle Seek Range"),
-            Self::SetCurrentStart => ("Set Current Start", "Set Current Position as Seek Start"),
+            Self::List => (
+                language.text("Chapters", "チャプター"),
+                language.text("Chapter List", "チャプター一覧"),
+            ),
+            Self::Add => (
+                language.text("Add", "追加"),
+                language.text("Add Chapter", "チャプターを追加"),
+            ),
+            Self::Previous => (
+                language.text("Prev", "前へ"),
+                language.text("Previous Chapter", "前のチャプター"),
+            ),
+            Self::Next => (
+                language.text("Next", "次へ"),
+                language.text("Next Chapter", "次のチャプター"),
+            ),
+            Self::SetChapterStart => (
+                language.text("Set Chapter Start", "チャプターを開始に"),
+                language.text(
+                    "Set Selected Chapter as Seek Start",
+                    "選択したチャプターをシーク範囲の開始にする",
+                ),
+            ),
+            Self::ToggleRange => (
+                language.text("Seek Range", "シーク範囲"),
+                language.text("Toggle Seek Range", "シーク範囲を切り替え"),
+            ),
+            Self::SetCurrentStart => (
+                language.text("Set Current Start", "再生位置を開始に"),
+                language.text(
+                    "Set Current Position as Seek Start",
+                    "再生位置をシーク範囲の開始にする",
+                ),
+            ),
         }
     }
 
-    fn key(self, keys: &HotkeyConfig) -> Key {
+    fn key(self, keys: &HotkeyConfig) -> KeyBinding {
         match self {
             Self::List => keys.open_chapters,
             Self::Add => keys.add_chapter,
@@ -67,6 +95,18 @@ enum Action {
 }
 
 impl App {
+    fn chapter_list_open(&mut self) -> &mut bool {
+        if self.fullscreen {
+            &mut self.chapters.fullscreen_open
+        } else {
+            &mut self.chapters.open
+        }
+    }
+
+    pub(super) fn enter_fullscreen_chapters(&mut self) {
+        self.chapters.fullscreen_open = self.chapters.open;
+    }
+
     pub(super) fn open_chapters(&mut self, path: &str) {
         self.chapters = ChapterControls::default();
         if path.contains("://") {
@@ -74,13 +114,23 @@ impl App {
         }
         match Chapters::open(Path::new(path)) {
             Ok(store) => self.chapters.store = store,
-            Err(e) => self.show_toast(format!("Cannot load chapters: {e:#}"), ToastKind::Error),
+            Err(e) => {
+                let message = self
+                    .config
+                    .ui_language
+                    .text("Cannot load chapters", "チャプターを読み込めませんでした");
+                self.show_toast(format!("{message}: {e:#}"), ToastKind::Error);
+            }
         }
     }
 
     fn save_chapters(&mut self, entries: Vec<Chapter>) -> bool {
         if let Err(e) = self.chapters.store.save(entries) {
-            self.show_toast(format!("Cannot save chapters: {e:#}"), ToastKind::Error);
+            let message = self
+                .config
+                .ui_language
+                .text("Cannot save chapters", "チャプターを保存できませんでした");
+            self.show_toast(format!("{message}: {e:#}"), ToastKind::Error);
             return false;
         }
         true
@@ -98,16 +148,30 @@ impl App {
             return;
         };
         let time_ms = canonical_time_ms(position);
+        let language = self.config.ui_language;
         let mut entries = self.chapters.store.entries.clone();
         if entries.iter().any(|c| c.time_ms == time_ms) {
-            self.show_toast("A chapter already exists here", ToastKind::Info);
+            self.show_toast(
+                language.text(
+                    "A chapter already exists here",
+                    "この位置には既にチャプターがあります",
+                ),
+                ToastKind::Info,
+            );
             return;
         }
-        let name = format!("Chapter {}", entries.len() + 1);
+        let name = format!(
+            "{} {}",
+            language.text("Chapter", "チャプター"),
+            entries.len() + 1
+        );
         entries.push(Chapter { time_ms, name });
         if self.save_chapters(entries) {
             self.mpv.seek_start.promote_chapter(time_ms);
-            self.show_toast("Chapter added", ToastKind::Success);
+            self.show_toast(
+                language.text("Chapter added", "チャプターを追加しました"),
+                ToastKind::Success,
+            );
         }
     }
 
@@ -149,8 +213,14 @@ impl App {
         } else if let Some(anchor) = self.mpv.seek_start.remembered() {
             self.activate_start(anchor, None);
         } else {
-            self.chapters.open = true;
-            self.show_toast("Choose Set Start in the chapter list", ToastKind::Info);
+            *self.chapter_list_open() = true;
+            self.show_toast(
+                self.config.ui_language.text(
+                    "Choose Set Start in the chapter list",
+                    "チャプター一覧で「開始に設定」を選んでください",
+                ),
+                ToastKind::Info,
+            );
         }
     }
 
@@ -172,7 +242,10 @@ impl App {
             return;
         }
         match control {
-            Control::List => self.chapters.open = !self.chapters.open,
+            Control::List => {
+                let open = self.chapter_list_open();
+                *open = !*open;
+            }
             Control::Add => self.add_chapter(),
             Control::Previous | Control::Next => {
                 if let Some(chapter) = self.adjacent_chapter(control == Control::Next) {
@@ -187,7 +260,7 @@ impl App {
                 }) {
                     self.select_chapter_start(ms, None);
                 } else {
-                    self.chapters.open = true;
+                    *self.chapter_list_open() = true;
                 }
             }
             Control::ToggleRange => self.toggle_chapter_range(),
@@ -202,21 +275,19 @@ impl App {
         }
     }
 
-    pub(super) fn chapter_shortcuts(&mut self, ui: &Ui, keys: &HotkeyConfig) {
-        let pressed =
-            ui.input(|input| Control::ALL.map(|control| input.key_pressed(control.key(keys))));
-        for (control, pressed) in Control::ALL.into_iter().zip(pressed) {
-            if pressed {
+    pub(super) fn chapter_shortcuts(&mut self, keys: &HotkeyConfig, pressed: &[KeyBinding]) {
+        for control in Control::ALL {
+            if pressed.contains(&control.key(keys)) {
                 self.run_chapter_control(control);
             }
         }
     }
 
     fn chapter_button(&mut self, ui: &mut Ui, control: Control, compact: bool) -> bool {
-        let (short, label) = control.labels();
+        let (short, label) = control.labels(self.config.ui_language);
         let key = key_label(control.key(&self.config.hotkeys));
         let selected = match control {
-            Control::List => self.chapters.open,
+            Control::List => *self.chapter_list_open(),
             Control::ToggleRange => self.mpv.seek_start.active().is_some(),
             _ => false,
         };
@@ -243,23 +314,32 @@ impl App {
         });
     }
 
+    pub(super) fn fullscreen_chapter_button(&mut self, ui: &mut Ui) {
+        self.chapter_button(ui, Control::List, true);
+    }
+
     pub(super) fn chapter_menu(&mut self, ui: &mut Ui) {
-        ui.menu_button("Chapters", |ui| {
-            for control in Control::ALL {
-                if self.chapter_button(ui, control, false) {
-                    ui.close();
+        ui.menu_button(
+            self.config.ui_language.text("Chapters", "チャプター"),
+            |ui| {
+                for control in Control::ALL {
+                    if self.chapter_button(ui, control, false) {
+                        ui.close();
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     pub(super) fn chapter_window(&mut self, ui: &mut Ui) {
-        if !self.chapters.open {
+        if !*self.chapter_list_open() {
             return;
         }
         let mut open = true;
         let mut action = None;
-        egui::Window::new("Chapter List")
+        let language = self.config.ui_language;
+        egui::Window::new(language.text("Chapter List", "チャプター一覧"))
+            .id(egui::Id::unique("chapter_list_window"))
             .open(&mut open)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -269,8 +349,10 @@ impl App {
                 let active = self.mpv.seek_start.active();
                 if let Some(SeekAnchor::Position(ms)) = active {
                     ui.strong(format!(
-                        "Seek Start: {} (Current Position)",
-                        format_time(ms)
+                        "{}: {} ({})",
+                        language.text("Seek Start", "シーク開始"),
+                        format_time(ms),
+                        language.text("Current Position", "再生位置"),
                     ));
                 }
                 egui::ScrollArea::vertical()
@@ -301,9 +383,12 @@ impl App {
                                     if ui
                                         .button(time)
                                         .on_hover_text(if earlier {
-                                            "Disable range and go to chapter"
+                                            language.text(
+                                                "Disable range and go to chapter",
+                                                "シーク範囲を解除してチャプターに移動",
+                                            )
                                         } else {
-                                            "Go to chapter"
+                                            language.text("Go to chapter", "チャプターに移動")
                                         })
                                         .clicked()
                                     {
@@ -311,9 +396,11 @@ impl App {
                                     }
                                     if is_start {
                                         ui.label(
-                                            RichText::new("Seek Start")
-                                                .strong()
-                                                .background_color(ui.visuals().selection.bg_fill),
+                                            RichText::new(
+                                                language.text("Seek Start", "シーク開始"),
+                                            )
+                                            .strong()
+                                            .background_color(ui.visuals().selection.bg_fill),
                                         );
                                     }
                                     if let Some((_, draft)) =
@@ -323,14 +410,17 @@ impl App {
                                         if ui
                                             .add_enabled(
                                                 !draft.trim().is_empty(),
-                                                Button::new("Save"),
+                                                Button::new(language.text("Save", "保存")),
                                             )
                                             .clicked()
                                         {
                                             action =
                                                 Some(Action::Rename(ms, draft.trim().to_owned()));
                                         }
-                                        if ui.button("Cancel").clicked() {
+                                        if ui
+                                            .button(language.text("Cancel", "キャンセル"))
+                                            .clicked()
+                                        {
                                             self.chapters.editing = None;
                                         }
                                     } else {
@@ -340,19 +430,27 @@ impl App {
                                                 self.chapters.selected == Some(ms),
                                                 if is_start { name.strong() } else { name },
                                             )
-                                            .on_hover_text("Select chapter")
+                                            .on_hover_text(
+                                                language.text("Select chapter", "チャプターを選択"),
+                                            )
                                             .clicked()
                                         {
                                             self.chapters.selected = Some(ms);
                                         }
-                                        if ui.button("Rename").clicked() {
+                                        if ui
+                                            .button(language.text("Rename", "名前を変更"))
+                                            .clicked()
+                                        {
                                             self.chapters.editing =
                                                 Some((ms, chapter.name.clone()));
                                         }
-                                        if ui.button("Set Start").clicked() {
+                                        if ui
+                                            .button(language.text("Set Start", "開始に設定"))
+                                            .clicked()
+                                        {
                                             action = Some(Action::Start(ms));
                                         }
-                                        if ui.button("Delete").clicked() {
+                                        if ui.button(language.text("Delete", "削除")).clicked() {
                                             action = Some(Action::Delete(ms));
                                         }
                                     }
@@ -361,14 +459,17 @@ impl App {
                         }
                         if !has_visible {
                             ui.label(if self.chapters.store.entries.is_empty() {
-                                "No chapters"
+                                language.text("No chapters", "チャプターはありません")
                             } else {
-                                "No chapters in the active seek range"
+                                language.text(
+                                    "No chapters in the active seek range",
+                                    "現在のシーク範囲にチャプターはありません",
+                                )
                             });
                         }
                     });
             });
-        self.chapters.open = open;
+        *self.chapter_list_open() = open;
         match action {
             Some(Action::Go(ms)) => {
                 if self

@@ -5,6 +5,28 @@ use crate::video::mpv_manager::MpvManager;
 use crate::video::thumbnail::ThumbnailManager;
 use eframe::egui::{self, Color32, Pos2, Response, Sense, Stroke, Ui, Widget};
 
+pub(super) fn chapter_marker_strip(ui: &mut Ui, range: SeekRange, chapters: &[Chapter]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), Sense::hover());
+    paint_chapter_markers(ui, rect, range, chapters);
+}
+
+fn paint_chapter_markers(ui: &Ui, rect: egui::Rect, range: SeekRange, chapters: &[Chapter]) {
+    let painter = ui.painter();
+    for chapter in chapters.iter().filter(|c| range.contains(c.seconds())) {
+        let x = rect.left() + range.fraction(chapter.seconds()) as f32 * rect.width();
+        let top = rect.top();
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(x - 4.0, top),
+                Pos2::new(x + 4.0, top),
+                Pos2::new(x, top + 7.0),
+            ],
+            Color32::GOLD,
+            Stroke::NONE,
+        ));
+    }
+}
+
 pub struct SeekbarWidget<'a> {
     mpv: &'a MpvManager,
     chapters: &'a [Chapter],
@@ -114,19 +136,7 @@ impl<'a> Widget for SeekbarWidget<'a> {
                 Stroke::new(5.0_f32, Color32::LIGHT_BLUE),
             );
 
-            for chapter in self.chapters.iter().filter(|c| range.contains(c.seconds())) {
-                let x = rect.left() + range.fraction(chapter.seconds()) as f32 * rect.width();
-                let top = rect.top();
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(x - 4.0, top),
-                        Pos2::new(x + 4.0, top),
-                        Pos2::new(x, top + 7.0),
-                    ],
-                    Color32::GOLD,
-                    Stroke::NONE,
-                ));
-            }
+            paint_chapter_markers(ui, rect, range, self.chapters);
             if range.contains(self.mpv.marker_time) {
                 let marker_x =
                     rect.left() + range.fraction(self.mpv.marker_time) as f32 * rect.width();

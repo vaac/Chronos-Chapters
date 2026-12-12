@@ -45,6 +45,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         centered: !config_loaded,
+        clipboard_shortcuts: false,
         viewport,
         ..Default::default()
     };

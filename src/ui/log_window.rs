@@ -1,3 +1,4 @@
+use crate::config::UiLanguage;
 use crate::logger::global_memory_logger;
 use eframe::egui::{self, Color32};
 use egui_extras::{Column, TableBuilder};
@@ -37,7 +38,7 @@ impl LogWindow {
         }
     }
 
-    pub fn ui_content(&mut self, ui: &mut egui::Ui) {
+    pub fn ui_content(&mut self, ui: &mut egui::Ui, language: UiLanguage) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(
                 egui_phosphor::regular::MAGNIFYING_GLASS,
@@ -45,10 +46,13 @@ impl LogWindow {
             ui.text_edit_singleline(&mut self.filter_query);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("ログフォルダを開く").clicked() {
+                if ui
+                    .button(language.text("Open Log Folder", "ログフォルダを開く"))
+                    .clicked()
+                {
                     Self::open_log_file();
                 }
-                if ui.button("クリア").clicked() {
+                if ui.button(language.text("Clear", "クリア")).clicked() {
                     if let Ok(mut entries) = global_memory_logger().entries().lock() {
                         entries.clear();
                     }
@@ -64,17 +68,17 @@ impl LogWindow {
             .stick_to_bottom(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::initial(55.0).resizable(false))
-            .column(Column::initial(60.0).resizable(false))
+            .column(Column::initial(72.0).resizable(false))
             .column(Column::remainder())
             .header(20.0, |mut header| {
                 header.col(|ui| {
-                    ui.strong("時刻");
+                    ui.strong(language.text("Time", "時刻"));
                 });
                 header.col(|ui| {
-                    ui.strong("レベル");
+                    ui.strong(language.text("Level", "レベル"));
                 });
                 header.col(|ui| {
-                    ui.strong("メッセージ");
+                    ui.strong(language.text("Message", "メッセージ"));
                 });
             })
             .body(|body| {
@@ -105,7 +109,14 @@ impl LogWindow {
                             ui.label(&entry.timestamp);
                         });
                         row.col(|ui| {
-                            ui.colored_label(color, entry.level.to_string());
+                            let label = match entry.level {
+                                log::Level::Error => language.text("ERROR", "エラー"),
+                                log::Level::Warn => language.text("WARN", "警告"),
+                                log::Level::Info => language.text("INFO", "情報"),
+                                log::Level::Debug => language.text("DEBUG", "デバッグ"),
+                                log::Level::Trace => language.text("TRACE", "トレース"),
+                            };
+                            ui.colored_label(color, label);
                         });
                         row.col(|ui| {
                             ui.colored_label(color, &entry.message);

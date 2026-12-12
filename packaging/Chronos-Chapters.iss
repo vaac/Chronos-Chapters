@@ -10,7 +10,7 @@
   #define OutputPath "..\target\windows-package"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.9"
+  #define AppVersion "0.0.1"
 #endif
 
 [Setup]

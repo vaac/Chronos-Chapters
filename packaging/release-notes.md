@@ -1,6 +1,6 @@
-# Chronos Chapter Edition — Experimental Pre-release
+# Chronos Chapters v0.0.1
 
-This experimental build is based on Chronos v0.1.9. It adds chapter management and chapter-based seeking for reviewing long recordings while they are still in progress.
+Chronos Chapters is a standalone Windows video player based on Chronos v0.1.9. It adds chapter management and chapter-based seeking for reviewing long recordings while they are still in progress.
 
 ## New Features
 
@@ -10,7 +10,9 @@ This experimental build is based on Chronos v0.1.9. It adds chapter management a
 - **Chapter Markers** — Display chapter positions directly on the seek bar.
 - **Chapter Navigation** — Navigate between chapters using dedicated controls.
 - **Chapter-Based Seek Range** — Use a selected chapter as the starting point of the seek bar, making navigation through long recordings easier. This feature can be toggled on or off.
-- **Customizable Keyboard Shortcuts** — Configure shortcuts for chapter-related operations.
+- **Custom Seek Buttons** — Use the 1-, 3-, and 5-second presets, add your own intervals, and choose which directions to display. The single-frame button can be hidden.
+- **Fullscreen** — Double-click the video to toggle fullscreen. Choose which playback and chapter controls stay visible, and open Settings from the fullscreen context menu.
+- **Customizable Keyboard Shortcuts** — Assign combinations using Ctrl, Alt, and Shift, with distinct left and right modifiers.
 - **Cursor Modes** — Use the Windows cursor by default or switch to the software cursor for capture. The software cursor can update between video frames.
 
 ## Installation
@@ -22,7 +24,6 @@ This release improves seeking in large standard MKV recordings while they are st
 
 ## Important Notes
 
-- This is an experimental pre-release built from the `main` branch.
 - Chapter information is stored externally rather than embedded into media files.
 - Seeking behavior during active recording may vary depending on the container format and recording state.
 - Bugs and compatibility issues may occur.

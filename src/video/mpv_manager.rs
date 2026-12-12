@@ -889,7 +889,7 @@ mod tests {
                 ext,
             )?;
 
-            tx.send((Command::Seek(0.0, SeekKind::Exact), 2, Some(3.0)))
+            tx.send((Command::Seek(-10.0, SeekKind::Relative), 2, Some(3.0)))
                 .unwrap();
             wait_for(
                 &snapshot,
@@ -934,6 +934,36 @@ mod tests {
                 },
                 ext,
             )?;
+
+            for (revision, seconds, boundary, positions) in [
+                (7, -30.0, Some(3.0), 2.9..=3.1),
+                (8, -10.0, None, 0.0..=0.1),
+                (9, 39.0, None, 38.8..=39.2),
+                (10, -2.5, None, 36.3..=36.7),
+                (11, 15.0, None, 39.0..=40.0),
+            ] {
+                if ext == "ts" && seconds == -2.5 {
+                    // The growing TS fixture can seek to a nearby timestamp instead.
+                    continue;
+                }
+                tx.send((
+                    Command::Seek(seconds, SeekKind::Relative),
+                    revision,
+                    boundary,
+                ))
+                .unwrap();
+                wait_for(
+                    &snapshot,
+                    |s| {
+                        s.revision == revision
+                            && s.loaded
+                            && !s.seeking
+                            && !s.playing
+                            && s.position.is_some_and(|t| positions.contains(&t))
+                    },
+                    &format!("{ext} relative seek {seconds:+}s"),
+                )?;
+            }
 
             drop(tx);
             worker.join().unwrap();
